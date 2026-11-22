@@ -8,6 +8,7 @@
  * Engine-parsing patterns reference DDDMUC/dsh-free-search (MIT).
  */
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { verifyMany } from './verify.js';
 
 export const SEARCH_ENGINES = ['bing', 'ddg', 'ddg-lite', 'searxng', 'exa', 'tavily'] as const;
 export type SearchEngine = (typeof SEARCH_ENGINES)[number];
@@ -719,7 +720,11 @@ export function registerPlatformSearchTool(ctx: any, cfg: () => SearchConfig): v
       query: { type: 'string', required: true, description: 'search query' },
       engine: { type: 'string', description: 'engine override: bing | ddg | ddg-lite | searxng | exa | tavily (default: auto)' },
       maxResults: { type: 'number', description: 'max results (default 5, max 20)' },
-      timeRange: { type: 'string', description: 'time filter: "day" | "week" | "month" | "year" or "3d"/"2w"/"1m"' }},
+      timeRange: { type: 'string', description: 'time filter: "day" | "week" | "month" | "year" or "3d"/"2w"/"1m"' },
+      // Opt-in, default false. Verification costs one HTTP request per source (up to
+      // maxResults), so it must not be the default: a search that silently takes 5x longer
+      // is a worse default than a search whose sources are unverified. The caller decides.
+      verify: { type: 'boolean', description: 'also verify each source URL (HTTP status, redirect, login wall, content mill, primary source); slower — one request per source (default false)' }},
     // The host validates tool schemas and aborts the plugin tree on a bad one:
     // `type: 'json'` is not a JSON-schema type, and an object schema must declare
     // `additionalProperties` explicitly.
@@ -731,10 +736,29 @@ export function registerPlatformSearchTool(ctx: any, cfg: () => SearchConfig): v
         maxResults: Number(args?.maxResults) || 5,
         engine: args?.engine ? String(args.engine) : undefined,
         timeRange: args?.timeRange ? String(args.timeRange) : undefined}, cfg());
+      // Opt-in verification. `verifyMany` never throws (an unreachable link is a result),
+      // so a failed verification must not turn a successful search into an error — but it
+      // must also not be silently swallowed: `verifyError` says it did not happen.
+      let verified: unknown;
+      let verifyError: string | undefined;
+      if (args?.verify === true) {
+        const urls = (out.sources ?? [])
+          .map((s: any) => (typeof s === 'string' ? s : s?.url))
+          .filter((u: any): u is string => typeof u === 'string' && u.length > 0);
+        if (urls.length > 0) {
+          try {
+            verified = await verifyMany(urls, { timeoutMs: 12000 });
+          } catch (e: any) {
+            verifyError = String(e?.message ?? e).slice(0, 200);
+          }
+        }
+      }
       return {
         engine: out.engine,
         ...(out.note ? { note: out.note } : {}),
-        sources: out.sources};
+        sources: out.sources,
+        ...(verified !== undefined ? { verified } : {}),
+        ...(verifyError ? { verifyError } : {})};
     }}));
 }
 

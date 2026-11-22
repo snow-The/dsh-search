@@ -2350,6 +2350,167 @@ function maybeStartServer() {
 
 // src/websearch.ts
 import { defineTool } from "@deepseek-ai/dsh-tools";
+
+// src/verify.ts
+var FARM_DOMAINS = [
+  "csdn.net",
+  "tencent.com",
+  "aliyun.com",
+  "51cto.com",
+  "cnblogs.com",
+  "jianshu.com",
+  "zhihu.com",
+  "juejin.cn",
+  "segmentfault.com",
+  "bilibili.com",
+  "sohu.com",
+  "163.com",
+  "sina.com",
+  "baijiahao.baidu.com",
+  "toutiao.com",
+  "w3cschool.cn",
+  "runoob.com",
+  "yiibai.com",
+  "biancheng.net",
+  "oschina.net",
+  "ppmy.cn"
+];
+var PRIMARY_DOMAINS = [
+  "github.com",
+  "raw.githubusercontent.com",
+  "gitlab.com",
+  "pypi.org",
+  "npmjs.com",
+  "arxiv.org",
+  "developer.mozilla.org",
+  "wikipedia.org",
+  "docs.python.org",
+  "nodejs.org",
+  "readthedocs.io",
+  "crates.io",
+  "huggingface.co",
+  "api-docs.deepseek.com",
+  "deepseek.com"
+];
+function hostOf(url) {
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+function underDomain(host, domain) {
+  return host === domain || host.endsWith("." + domain);
+}
+function kindOf(contentType) {
+  const ct = contentType.toLowerCase();
+  if (ct.includes("text/html") || ct.includes("application/xhtml")) return "html";
+  if (ct.startsWith("text/") || ct.includes("json") || ct.includes("xml")) return "text";
+  if (ct) return "binary";
+  return "unknown";
+}
+function titleOf(html) {
+  const m = html.match(/<title[^>]*>([\s\S]{0,300}?)<\/title>/i);
+  if (!m) return void 0;
+  return m[1].replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
+}
+function textOf(html) {
+  return html.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
+}
+async function verifyOne(url, opts = {}) {
+  const timeoutMs = opts.timeoutMs ?? 12e3;
+  const maxChars = opts.maxChars ?? 2e3;
+  const host = hostOf(url);
+  const base = {
+    url,
+    ok: false,
+    status: 0,
+    finalUrl: url,
+    kind: "unknown",
+    authWall: false,
+    farm: FARM_DOMAINS.some((d) => underDomain(host, d)),
+    primary: PRIMARY_DOMAINS.some((d) => underDomain(host, d)),
+    ms: 0
+  };
+  const t0 = Date.now();
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      redirect: "follow",
+      headers: {
+        // An explicit product agent, not a browser disguise: a site that refuses this
+        // refuses a bot, and pretending otherwise only hides that from the caller.
+        "user-agent": "deepseek-harness/0.0.1 (+https://github.com/deepseek-ai)",
+        accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8"
+      },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    base.status = res.status;
+    base.finalUrl = res.url || url;
+    base.kind = kindOf(res.headers.get("content-type") ?? "");
+    base.authWall = res.status === 401 || res.status === 403;
+    base.ok = res.status >= 200 && res.status < 300;
+    if (opts.read && base.ok && (base.kind === "html" || base.kind === "text")) {
+      const HEAD_BYTES = 64 * 1024;
+      const body = (await res.text()).slice(0, Math.max(HEAD_BYTES, maxChars * 4));
+      if (base.kind === "html") {
+        base.title = titleOf(body);
+        base.excerpt = textOf(body).slice(0, maxChars);
+      } else {
+        const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+        if (ct.includes("json")) {
+          try {
+            const j = JSON.parse(body);
+            const named = j.full_name ?? j.name ?? j.title ?? j.id;
+            if (typeof named === "string") base.title = named;
+            base.excerpt = JSON.stringify(j).slice(0, maxChars);
+          } catch {
+            base.excerpt = body.slice(0, maxChars);
+          }
+        } else {
+          base.excerpt = body.slice(0, maxChars);
+        }
+      }
+    } else {
+      await res.arrayBuffer().catch(() => void 0);
+    }
+  } catch (e) {
+    base.error = e instanceof Error ? e.message : String(e);
+  }
+  base.ms = Date.now() - t0;
+  return base;
+}
+async function verifyMany(urls, opts = {}, concurrency = 6) {
+  const unique = [...new Set(urls.filter((u) => /^https?:\/\//i.test(u)))];
+  const out = new Array(unique.length);
+  let next = 0;
+  const worker = async () => {
+    for (; ; ) {
+      const i = next++;
+      if (i >= unique.length) return;
+      out[i] = await verifyOne(unique[i], opts);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, unique.length) }, worker));
+  return out;
+}
+function summarize(links) {
+  const ok = links.filter((l) => l.ok).length;
+  const farm = links.filter((l) => l.farm).length;
+  const primary = links.filter((l) => l.primary).length;
+  return {
+    total: links.length,
+    ok,
+    dead: links.length - ok,
+    authWall: links.filter((l) => l.authWall).length,
+    farm,
+    primary,
+    // No reachable source, or every reachable one is a content mill.
+    unusable: links.length === 0 || ok === 0 || primary === 0 && farm === ok
+  };
+}
+
+// src/websearch.ts
 var SEARCH_ENGINES = ["bing", "ddg", "ddg-lite", "searxng", "exa", "tavily"];
 var BING_URL = "https://www.bing.com/search";
 var DDG_HTML_URL = "https://html.duckduckgo.com/html/";
@@ -2888,7 +3049,11 @@ function registerPlatformSearchTool(ctx, cfg) {
       query: { type: "string", required: true, description: "search query" },
       engine: { type: "string", description: "engine override: bing | ddg | ddg-lite | searxng | exa | tavily (default: auto)" },
       maxResults: { type: "number", description: "max results (default 5, max 20)" },
-      timeRange: { type: "string", description: 'time filter: "day" | "week" | "month" | "year" or "3d"/"2w"/"1m"' }
+      timeRange: { type: "string", description: 'time filter: "day" | "week" | "month" | "year" or "3d"/"2w"/"1m"' },
+      // Opt-in, default false. Verification costs one HTTP request per source (up to
+      // maxResults), so it must not be the default: a search that silently takes 5x longer
+      // is a worse default than a search whose sources are unverified. The caller decides.
+      verify: { type: "boolean", description: "also verify each source URL (HTTP status, redirect, login wall, content mill, primary source); slower \u2014 one request per source (default false)" }
     },
     // The host validates tool schemas and aborts the plugin tree on a bad one:
     // `type: 'json'` is not a JSON-schema type, and an object schema must declare
@@ -2902,10 +3067,24 @@ function registerPlatformSearchTool(ctx, cfg) {
         engine: args?.engine ? String(args.engine) : void 0,
         timeRange: args?.timeRange ? String(args.timeRange) : void 0
       }, cfg());
+      let verified;
+      let verifyError;
+      if (args?.verify === true) {
+        const urls = (out.sources ?? []).map((s) => typeof s === "string" ? s : s?.url).filter((u) => typeof u === "string" && u.length > 0);
+        if (urls.length > 0) {
+          try {
+            verified = await verifyMany(urls, { timeoutMs: 12e3 });
+          } catch (e) {
+            verifyError = String(e?.message ?? e).slice(0, 200);
+          }
+        }
+      }
       return {
         engine: out.engine,
         ...out.note ? { note: out.note } : {},
-        sources: out.sources
+        sources: out.sources,
+        ...verified !== void 0 ? { verified } : {},
+        ...verifyError ? { verifyError } : {}
       };
     }
   }));
@@ -2959,165 +3138,6 @@ function registerWebProvider(ctx, cfg) {
     }
   } catch {
   }
-}
-
-// src/verify.ts
-var FARM_DOMAINS = [
-  "csdn.net",
-  "tencent.com",
-  "aliyun.com",
-  "51cto.com",
-  "cnblogs.com",
-  "jianshu.com",
-  "zhihu.com",
-  "juejin.cn",
-  "segmentfault.com",
-  "bilibili.com",
-  "sohu.com",
-  "163.com",
-  "sina.com",
-  "baijiahao.baidu.com",
-  "toutiao.com",
-  "w3cschool.cn",
-  "runoob.com",
-  "yiibai.com",
-  "biancheng.net",
-  "oschina.net",
-  "ppmy.cn"
-];
-var PRIMARY_DOMAINS = [
-  "github.com",
-  "raw.githubusercontent.com",
-  "gitlab.com",
-  "pypi.org",
-  "npmjs.com",
-  "arxiv.org",
-  "developer.mozilla.org",
-  "wikipedia.org",
-  "docs.python.org",
-  "nodejs.org",
-  "readthedocs.io",
-  "crates.io",
-  "huggingface.co",
-  "api-docs.deepseek.com",
-  "deepseek.com"
-];
-function hostOf(url) {
-  try {
-    return new URL(url).hostname.toLowerCase().replace(/^www\./, "");
-  } catch {
-    return "";
-  }
-}
-function underDomain(host, domain) {
-  return host === domain || host.endsWith("." + domain);
-}
-function kindOf(contentType) {
-  const ct = contentType.toLowerCase();
-  if (ct.includes("text/html") || ct.includes("application/xhtml")) return "html";
-  if (ct.startsWith("text/") || ct.includes("json") || ct.includes("xml")) return "text";
-  if (ct) return "binary";
-  return "unknown";
-}
-function titleOf(html) {
-  const m = html.match(/<title[^>]*>([\s\S]{0,300}?)<\/title>/i);
-  if (!m) return void 0;
-  return m[1].replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
-}
-function textOf(html) {
-  return html.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
-}
-async function verifyOne(url, opts = {}) {
-  const timeoutMs = opts.timeoutMs ?? 12e3;
-  const maxChars = opts.maxChars ?? 2e3;
-  const host = hostOf(url);
-  const base = {
-    url,
-    ok: false,
-    status: 0,
-    finalUrl: url,
-    kind: "unknown",
-    authWall: false,
-    farm: FARM_DOMAINS.some((d) => underDomain(host, d)),
-    primary: PRIMARY_DOMAINS.some((d) => underDomain(host, d)),
-    ms: 0
-  };
-  const t0 = Date.now();
-  try {
-    const res = await fetch(url, {
-      method: "GET",
-      redirect: "follow",
-      headers: {
-        // An explicit product agent, not a browser disguise: a site that refuses this
-        // refuses a bot, and pretending otherwise only hides that from the caller.
-        "user-agent": "deepseek-harness/0.0.1 (+https://github.com/deepseek-ai)",
-        accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8"
-      },
-      signal: AbortSignal.timeout(timeoutMs)
-    });
-    base.status = res.status;
-    base.finalUrl = res.url || url;
-    base.kind = kindOf(res.headers.get("content-type") ?? "");
-    base.authWall = res.status === 401 || res.status === 403;
-    base.ok = res.status >= 200 && res.status < 300;
-    if (opts.read && base.ok && (base.kind === "html" || base.kind === "text")) {
-      const HEAD_BYTES = 64 * 1024;
-      const body = (await res.text()).slice(0, Math.max(HEAD_BYTES, maxChars * 4));
-      if (base.kind === "html") {
-        base.title = titleOf(body);
-        base.excerpt = textOf(body).slice(0, maxChars);
-      } else {
-        const ct = (res.headers.get("content-type") ?? "").toLowerCase();
-        if (ct.includes("json")) {
-          try {
-            const j = JSON.parse(body);
-            const named = j.full_name ?? j.name ?? j.title ?? j.id;
-            if (typeof named === "string") base.title = named;
-            base.excerpt = JSON.stringify(j).slice(0, maxChars);
-          } catch {
-            base.excerpt = body.slice(0, maxChars);
-          }
-        } else {
-          base.excerpt = body.slice(0, maxChars);
-        }
-      }
-    } else {
-      await res.arrayBuffer().catch(() => void 0);
-    }
-  } catch (e) {
-    base.error = e instanceof Error ? e.message : String(e);
-  }
-  base.ms = Date.now() - t0;
-  return base;
-}
-async function verifyMany(urls, opts = {}, concurrency = 6) {
-  const unique = [...new Set(urls.filter((u) => /^https?:\/\//i.test(u)))];
-  const out = new Array(unique.length);
-  let next = 0;
-  const worker = async () => {
-    for (; ; ) {
-      const i = next++;
-      if (i >= unique.length) return;
-      out[i] = await verifyOne(unique[i], opts);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(concurrency, unique.length) }, worker));
-  return out;
-}
-function summarize(links) {
-  const ok = links.filter((l) => l.ok).length;
-  const farm = links.filter((l) => l.farm).length;
-  const primary = links.filter((l) => l.primary).length;
-  return {
-    total: links.length,
-    ok,
-    dead: links.length - ok,
-    authWall: links.filter((l) => l.authWall).length,
-    farm,
-    primary,
-    // No reachable source, or every reachable one is a content mill.
-    unusable: links.length === 0 || ok === 0 || primary === 0 && farm === ok
-  };
 }
 
 // src/index.ts
