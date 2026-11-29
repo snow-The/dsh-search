@@ -827,7 +827,18 @@ export function registerWebProvider(ctx: any, cfg: () => SearchConfig): void {
   } else if (effective === 'dsh-search') {
     console.log('[dsh-search] provider registered OK (web_search -> dsh-search)');
   } else {
-    console.warn('[dsh-search] provider registered, but web_search routes to "' + effective + '" instead of the free local chain (bing/ddg/searxng); platform_search still uses it');
+    // 2026-11-29：这句警告原来只说「路由到别家」，读起来像「在花钱买额度」。
+    // 而官方定价页写明 **2026-11-18 12:00（北京时间）起，模型调用触发的 server-side search 不再按次计费**，
+    // 改成把结果并入 context 按 token 计费；$0.75/1000 次只对「独立调用 Search API」成立。
+    // 所以分岔的代價不是「一笔按次的账」，而是「这次搜索的 token 计入本轮上下文」。
+    // 判準：一条警告如果它的代价描述过期了，它会把读者推去改一个没必要的设定。
+    console.warn(
+      '[dsh-search] provider registered, but web_search routes to "' +
+        effective +
+        '" instead of the free local chain (bing/ddg/searxng); platform_search still uses it. ' +
+        'Cost note (pricing observed 2026-11-29): since 2026-11-18 server-side search triggered by a model call is ' +
+        'billed as context tokens, not per request — $0.75/1000 applies only to standalone Search API calls.',
+    );
   }
   try {
     if (typeof ctx.onDispose === 'function') {

@@ -3125,7 +3125,9 @@ function registerWebProvider(ctx, cfg) {
   } else if (effective === "dsh-search") {
     console.log("[dsh-search] provider registered OK (web_search -> dsh-search)");
   } else {
-    console.warn('[dsh-search] provider registered, but web_search routes to "' + effective + '" instead of the free local chain (bing/ddg/searxng); platform_search still uses it');
+    console.warn(
+      '[dsh-search] provider registered, but web_search routes to "' + effective + '" instead of the free local chain (bing/ddg/searxng); platform_search still uses it. Cost note (pricing observed 2026-11-29): since 2026-11-18 server-side search triggered by a model call is billed as context tokens, not per request \u2014 $0.75/1000 applies only to standalone Search API calls.'
+    );
   }
   try {
     if (typeof ctx.onDispose === "function") {
