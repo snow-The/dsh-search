@@ -83,14 +83,25 @@ async function arkEmbed(texts) {
     return null;
   }
 }
-async function embedTexts(texts) {
+async function embedTextsDetailed(texts) {
   const out = [];
+  let backend = "ark";
+  let reason;
   for (let i = 0; i < texts.length; i += BATCH) {
     const batch = texts.slice(i, i + BATCH);
     const remote = await arkEmbed(batch);
-    out.push(...remote ?? batch.map(hashEmbed));
+    if (remote === null) {
+      backend = "hash";
+      reason ??= process.env.ARK_API_KEY ? "ARK \u547C\u53EB\u5931\u6557\uFF0C\u56DE\u9000 64 \u7DAD hash" : "\u6C92\u6709 ARK_API_KEY\uFF0C\u56DE\u9000 64 \u7DAD hash";
+      out.push(...batch.map(hashEmbed));
+    } else {
+      out.push(...remote);
+    }
   }
-  return out;
+  return { vectors: out, backend, reason };
+}
+async function embedTexts(texts) {
+  return (await embedTextsDetailed(texts)).vectors;
 }
 function cosine(a, b) {
   const n = Math.min(a.length, b.length);
@@ -3446,10 +3457,12 @@ async function apply(ctx) {
       const q = String(args?.q ?? "").trim();
       if (!q) throw new Error("q required");
       const k = Math.min(Math.max(Number(args?.k) || 5, 1), 20);
-      const vec = (await embedTexts([q]))[0];
+      const emb = await embedTextsDetailed([q]);
+      const vec = emb.vectors[0];
       const hits = getStore().search(vec, k);
       if (!hits.length) return "corpus empty \u2014 add urls first via search_corpus_add";
-      return hits.map((h, i) => "[" + (i + 1) + "] " + h.score.toFixed(3) + " " + h.url + "\n  " + h.chunk.slice(0, 240)).join("\n");
+      const backendLine = emb.backend === "ark" ? "embedding: ark (" + (process.env.DSH_BROWSER_EMBED_MODEL || "doubao-embedding-large") + ")" : "embedding: **hash 64-dim**\uFF08\u4E0D\u662F\u8A9E\u7FA9\uFF09\u2014 " + (emb.reason ?? "\u672A\u77E5\u539F\u56E0");
+      return backendLine + "\n" + hits.map((h, i) => "[" + (i + 1) + "] " + h.score.toFixed(3) + " " + h.url + "\n  " + h.chunk.slice(0, 240)).join("\n");
     }
   }));
   ctx.tools.register(defineTool2({

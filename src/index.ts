@@ -7,7 +7,7 @@
  *  - optional local HTTP API on native node:http (DSH_SEARCH_HTTP_PORT)
  */
 import { defineTool } from '@deepseek-ai/dsh-tools';
-import { extractText, chunkText, embedTexts, getStore, resetStore } from './query.js';
+import { extractText, chunkText, embedTexts, embedTextsDetailed, getStore, resetStore } from './query.js';
 import { githubSearch, githubToken, type GitHubKind } from './github.js';
 import { callOpenApi } from './openapi.js';
 import { arxivSearchBatch, formatBatch } from './arxiv.js';
@@ -313,10 +313,20 @@ export async function apply(ctx: any) {
       const q = String(args?.q ?? '').trim();
       if (!q) throw new Error('q required');
       const k = Math.min(Math.max(Number(args?.k) || 5, 1), 20);
-      const vec = (await embedTexts([q]))[0];
+      // 2026-12-06：一次呼叫就拿到「向量 + 這次走哪條路」。
+      // 舊版先 `embedTexts` 再 `embedTextsDetailed`，那會**打兩次 ARK**——
+      // 判準：一個「多回一個欄位」的改動不該讓成本翻倍。
+      const emb = await embedTextsDetailed([q]);
+      const vec = emb.vectors[0];
       const hits = getStore().search(vec, k);
       if (!hits.length) return 'corpus empty — add urls first via search_corpus_add';
-      return hits.map((h, i) => '[' + (i + 1) + '] ' + h.score.toFixed(3) + ' ' + h.url + '\n  ' + h.chunk.slice(0, 240)).join('\n');
+      // 自報這條路走的是真語義還是 64 維 hash。
+      // 沒有這一行，「我們是混合檢索」對代碼路徑成立、對品質不成立，而呼叫方無法分辨。
+      const backendLine = emb.backend === 'ark'
+        ? 'embedding: ark (' + (process.env.DSH_BROWSER_EMBED_MODEL || 'doubao-embedding-large') + ')'
+        : 'embedding: **hash 64-dim**（不是語義）— ' + (emb.reason ?? '未知原因');
+      return backendLine + '\n' +
+        hits.map((h, i) => '[' + (i + 1) + '] ' + h.score.toFixed(3) + ' ' + h.url + '\n  ' + h.chunk.slice(0, 240)).join('\n');
     }}));
 
   // --- search_corpus_clear ---
